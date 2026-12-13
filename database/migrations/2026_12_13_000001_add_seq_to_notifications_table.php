@@ -21,56 +21,79 @@ use Illuminate\Support\Facades\DB;
  * and the sequence could hand out overlapping ranges. `OWNED BY` ties the
  * sequence lifetime to the column so `down()` does not leave it behind.
  *
- * Locking note: `ADD COLUMN` (nullable, no default) is metadata-only, the
- * backfill is a single UPDATE and the index build takes a SHARE lock that
- * blocks writes for its duration. The notifications table is small (measured
- * at 48 kB / 0 rows on the dev database) and the retention job keeps it
- * bounded; if a deployment's table is large enough that the index build needs
- * a maintenance window, build it CONCURRENTLY in a separate transactionless
- * step first — do not widen this migration's scope.
+ * Concurrency contract (#2237): the nullable-column window, the backfill and
+ * the switch to `NOT NULL` + `DEFAULT nextval(...)` run in ONE transaction,
+ * and that transaction takes `ACCESS EXCLUSIVE` on the table before the first
+ * schema change. A concurrent INSERT therefore either commits before the lock
+ * (and is included in the backfill) or waits until the transaction commits
+ * (and then gets its seq from the now-installed default). No row can be
+ * inserted into the gap between the backfill and `SET DEFAULT`, so `SET NOT
+ * NULL` cannot fail on a stray NULL and the table is never left half-migrated:
+ * PostgreSQL DDL is transactional, so a failure rolls the whole block back.
+ *
+ * The lock blocks reads for the (short) duration of the backfill and index
+ * build. That is acceptable because the table is retention-bounded by
+ * `CleanNotificationsJob` (7 days) and small. If a deployment's table is large
+ * enough that this needs a maintenance window, build the index CONCURRENTLY in
+ * a separate, transactionless step first — do not widen this migration's scope.
  */
 return new class extends Migration
 {
     public function up(): void
     {
-        DB::statement('ALTER TABLE notifications ADD COLUMN seq BIGINT');
+        DB::transaction(function (): void {
+            // ALTER TABLE ... ADD COLUMN needs ACCESS EXCLUSIVE anyway; taking
+            // it explicitly up front makes the intent unmistakable and covers
+            // every statement below with the same write barrier.
+            DB::statement('LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE');
 
-        DB::statement(<<<'SQL'
-            UPDATE notifications AS n
-            SET seq = ordered.rn
-            FROM (
-                SELECT id, row_number() OVER (ORDER BY created_at, id) AS rn
-                FROM notifications
-            ) AS ordered
-            WHERE n.id = ordered.id
-        SQL);
+            DB::statement('ALTER TABLE notifications ADD COLUMN seq BIGINT');
 
-        DB::statement('CREATE SEQUENCE notifications_seq_seq');
+            DB::statement(<<<'SQL'
+                UPDATE notifications AS n
+                SET seq = ordered.rn
+                FROM (
+                    SELECT id, row_number() OVER (ORDER BY created_at, id) AS rn
+                    FROM notifications
+                ) AS ordered
+                WHERE n.id = ordered.id
+            SQL);
 
-        // `setval(..., false)` makes the next nextval() return exactly this
-        // value: max(seq) + 1, or 1 on an empty table.
-        DB::statement(<<<'SQL'
-            SELECT setval(
-                'notifications_seq_seq',
-                COALESCE((SELECT MAX(seq) FROM notifications), 0) + 1,
-                false
-            )
-        SQL);
+            DB::statement('CREATE SEQUENCE notifications_seq_seq');
 
-        DB::statement('ALTER SEQUENCE notifications_seq_seq OWNED BY notifications.seq');
-        DB::statement("ALTER TABLE notifications ALTER COLUMN seq SET DEFAULT nextval('notifications_seq_seq')");
-        DB::statement('ALTER TABLE notifications ALTER COLUMN seq SET NOT NULL');
+            // `setval(..., false)` makes the next nextval() return exactly this
+            // value: max(seq) + 1, or 1 on an empty table.
+            DB::statement(<<<'SQL'
+                SELECT setval(
+                    'notifications_seq_seq',
+                    COALESCE((SELECT MAX(seq) FROM notifications), 0) + 1,
+                    false
+                )
+            SQL);
 
-        // Serves both the cursor predicate (`seq > ?`) and the per-user scan.
-        DB::statement('CREATE INDEX notifications_user_id_seq_index ON notifications (user_id, seq)');
+            DB::statement('ALTER SEQUENCE notifications_seq_seq OWNED BY notifications.seq');
+            DB::statement("ALTER TABLE notifications ALTER COLUMN seq SET DEFAULT nextval('notifications_seq_seq')");
+            DB::statement('ALTER TABLE notifications ALTER COLUMN seq SET NOT NULL');
+
+            // The row_number backfill is dense and the sequence continues
+            // above it, so every seq is unique. Pin that invariant in the
+            // schema so a future writer cannot silently reuse a cursor value.
+            DB::statement('CREATE UNIQUE INDEX notifications_seq_unique ON notifications (seq)');
+
+            // Serves both the cursor predicate (`seq > ?`) and the per-user scan.
+            DB::statement('CREATE INDEX notifications_user_id_seq_index ON notifications (user_id, seq)');
+        });
     }
 
     public function down(): void
     {
-        DB::statement('DROP INDEX IF EXISTS notifications_user_id_seq_index');
-        DB::statement('ALTER TABLE notifications DROP COLUMN IF EXISTS seq');
-        // Dropping an owned column drops its sequence too; keep the explicit
-        // statement so a partially applied `up()` still rolls back cleanly.
-        DB::statement('DROP SEQUENCE IF EXISTS notifications_seq_seq');
+        DB::transaction(function (): void {
+            DB::statement('DROP INDEX IF EXISTS notifications_seq_unique');
+            DB::statement('DROP INDEX IF EXISTS notifications_user_id_seq_index');
+            DB::statement('ALTER TABLE notifications DROP COLUMN IF EXISTS seq');
+            // Dropping an owned column drops its sequence too; keep the explicit
+            // statement so a partially applied `up()` still rolls back cleanly.
+            DB::statement('DROP SEQUENCE IF EXISTS notifications_seq_seq');
+        });
     }
 };
