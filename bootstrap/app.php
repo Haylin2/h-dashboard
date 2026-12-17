@@ -114,6 +114,19 @@ return Application::configure(basePath: dirname(__DIR__))
         $schedule->job(new SyncZabbixJob)
             ->everyFiveMinutes()
             ->withoutOverlapping();
+
+        // Issue #2333: ops:heartbeat writes the scheduler last-run row every
+        // minute; ops:check evaluates config/monitoring.php thresholds and the
+        // heartbeat age every 5 minutes. Register the heartbeat first so the
+        // same-minute check sees the fresh row. Both have bounded locks like
+        // the other writers above.
+        $schedule->command('ops:heartbeat')
+            ->everyMinute()
+            ->withoutOverlapping(5);
+
+        $schedule->command('ops:check')
+            ->everyFiveMinutes()
+            ->withoutOverlapping(10);
     })
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->statefulApi();

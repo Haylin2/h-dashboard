@@ -40,6 +40,8 @@ test('registry excludes system and postgis tables', function () {
         'cache', 'cache_locks', 'sessions', 'jobs', 'job_batches',
         'failed_jobs', 'password_reset_tokens', 'personal_access_tokens',
         'migrations', 'backup_runs', 'import_runs',
+        // scheduler/ops state (#2333) — recorded, never part of a restore
+        'scheduler_heartbeats', 'monitoring_alerts',
         // PostGIS / ledger
         'spatial_ref_sys', 'geometry_columns', 'geography_columns',
     ];

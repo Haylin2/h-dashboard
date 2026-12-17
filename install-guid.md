@@ -502,10 +502,13 @@ sudo systemctl enable --now h-dashboard-queue h-dashboard-queue-maintenance h-da
 ```
 
 Scheduler cron (`crontab -e` as the app user) — runs recurring todos, due
-maintenance, archives, daily reports, Zabbix sync:
+maintenance, archives, daily reports, Zabbix sync, the `ops:heartbeat`
+heartbeat and the `ops:check` threshold check. Do **not** discard its output:
+`logger` sends it to syslog/journald so alert lines survive (redirect to a
+rotated file if this host has no syslog):
 
 ```cron
-* * * * * cd /home/dashboard/h-dashboard && php artisan schedule:run >> /dev/null 2>&1
+* * * * * cd /home/dashboard/h-dashboard && php artisan schedule:run 2>&1 | logger -t h-dashboard-scheduler
 ```
 
 ---
@@ -707,13 +710,23 @@ curl -fsS http://127.0.0.1/ready
 # {"status":"ok","checks":{"database":true,"redis":true,"queue":true}}
 ```
 
-Alert thresholds for failed jobs, disk usage and certificate expiry are
-configured in `config/monitoring.php` and its `MONITORING_*` env keys (for
-example `MONITORING_FAILED_JOBS_THRESHOLD`, `MONITORING_DISK_WARN_PERCENT`,
-`MONITORING_CERT_WARN_DAYS`). The env template ships safe defaults; set
-`MONITORING_CERT_ENABLED=true` and `MONITORING_CERT_HOST` after TLS is in place.
-The full alert queries, cron guidance and `send_default_pii` notes are in
-[docs/operations/monitoring.md](docs/operations/monitoring.md).
+Alert thresholds for failed jobs, disk usage, certificate expiry, backup age
+and scheduler heartbeat are configured in `config/monitoring.php` and its
+`MONITORING_*` env keys (for example `MONITORING_FAILED_JOBS_THRESHOLD`,
+`MONITORING_DISK_WARN_PERCENT`, `MONITORING_CERT_WARN_DAYS`,
+`MONITORING_BACKUP_MAX_AGE_HOURS`, `MONITORING_HEARTBEAT_MAX_AGE_MINUTES`).
+The env template ships safe defaults; set `MONITORING_CERT_ENABLED=true` and
+`MONITORING_CERT_HOST` after TLS is in place.
+
+The repository now schedules the checks itself: `ops:heartbeat` writes the
+scheduler last-run row every minute and `ops:check` evaluates the thresholds
+every five minutes, records alerts in `monitoring_alerts`, logs them via
+Laravel's logger and exits non-zero while any alert is active. Delivery is
+log + database record only (no outbound secrets); route logs or query the
+tables to page on-call. The full checks, queries, cron/systemd timer examples
+and `send_default_pii` notes are in
+[docs/operations/monitoring.md](docs/operations/monitoring.md). Do not discard
+scheduler cron output (§11).
 
 Sentry is installed but off by default (`SENTRY_LARAVEL_DSN` empty, so no
 external traffic). To enable it, set the DSN in `.env`, keep

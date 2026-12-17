@@ -120,6 +120,7 @@ Two different questions hide behind "does it work offline":
 |---|---|---|
 | Zabbix API | `config/services.php:38` → `ZABBIX_URL` | no — internal network |
 | Sentry | `config/sentry.php`, `SENTRY_LARAVEL_DSN` | only when a DSN is set (empty by default) |
+| TLS certificate probe (`ops:check`) | `config/monitoring.php` → `MONITORING_CERT_HOST`/`MONITORING_CERT_PORT` | only when `MONITORING_CERT_ENABLED=true` (false by default) |
 | Mail | `MAIL_*` | only when mail sending is enabled |
 | OSRM / Nominatim | `config/map.php:5-27,30-37` | no — `127.0.0.1` |
 
